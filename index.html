@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket recorder receiver</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 20px; max-width: 520px; }
+  button { font-size: 18px; padding: 14px 20px; }
+  #status { margin: 16px 0; white-space: pre-line; }
+  li { margin-bottom: 16px; }
+  audio { display: block; width: 100%; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>Pocket recorder</h1>
+<input id="key" type="password" placeholder="Device password" style="font-size:18px;padding:12px;width:100%;box-sizing:border-box;margin-bottom:12px">
+<button id="connect">Connect</button>
+<div id="status">Not connected.</div>
+<p>Keep this page open with the screen on. Download anything you want to keep:
+closing the page clears the list.</p>
+<ul id="files"></ul>
+
+<script>
+const SVC   = "7a1e0001-5b2c-4f7a-9d3e-2c8b6a4f1d90";
+const AUDIO = "7a1e0002-5b2c-4f7a-9d3e-2c8b6a4f1d90";
+const EVENT = "7a1e0003-5b2c-4f7a-9d3e-2c8b6a4f1d90";
+const CTRL  = "7a1e0004-5b2c-4f7a-9d3e-2c8b6a4f1d90";
+const RATE = 16000;
+const PART_SAMPLES = RATE * 600;   // save a file every 10 minutes
+
+const STEPS = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,
+  60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,
+  449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,
+  2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,
+  9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,
+  32767];
+const INDEX_STEP = [-1,-1,-1,-1,2,4,6,8];
+
+let device = null, chunks = [], total = 0, marks = [], startedAt = null;
+let lastSeq = null, lost = 0;
+
+const $ = id => document.getElementById(id);
+const say = text => { $("status").textContent = text; };
+
+// view is a DataView: seq, predictor, step index, byte count, then audio.
+function decode(view) {
+  let pred = view.getInt16(2, true);
+  let index = Math.min(88, view.getUint8(4));
+  const bytes = view.getUint8(5);
+  const out = new Int16Array(bytes * 2);
+  for (let i = 0; i < bytes * 2; i++) {
+    const b = view.getUint8(6 + (i >> 1));
+    const code = (i & 1) ? b >> 4 : b & 15;
+    const step = STEPS[index];
+    let delta = step >> 3;
+    if (code & 4) delta += step;
+    if (code & 2) delta += step >> 1;
+    if (code & 1) delta += step >> 2;
+    pred = Math.max(-32768, Math.min(32767, pred + ((code & 8) ? -delta : delta)));
+    index = Math.max(0, Math.min(88, index + INDEX_STEP[code & 7]));
+    out[i] = pred;
+  }
+  return out;
+}
+
+function onAudio(e) {
+  const view = e.target.value;
+  if (view.byteLength < 6 || view.byteLength < 6 + view.getUint8(5)) return;
+  const seq = view.getUint16(0, true);
+  const pcm = decode(view);
+  if (!startedAt) startedAt = new Date();
+  if (lastSeq !== null) {
+    const gap = (seq - lastSeq - 1) & 0xFFFF;
+    if (gap > 0 && gap < 500) {            // fill lost packets with silence
+      lost += gap;
+      chunks.push(new Int16Array(gap * pcm.length));
+      total += gap * pcm.length;
+    }
+  }
+  lastSeq = seq;
+  chunks.push(pcm);
+  total += pcm.length;
+  if (total % (RATE * 2) < pcm.length) {
+    say(`Receiving: ${Math.floor(total / RATE)} s\nLost packets: ${lost}`);
+  }
+  if (total >= PART_SAMPLES) savePart();
+}
+
+function onEvent(e) {
+  const text = new TextDecoder().decode(e.target.value);
+  if (text === "START") { savePart(); lastSeq = null; lost = 0; }
+  if (text === "STOP") { savePart(); lastSeq = null; say("Connected. Saved."); }
+  if (text === "MARK") marks.push(total / RATE);
+}
+
+function wav(pieces, samples) {
+  let peak = 1;
+  for (const p of pieces) for (const s of p) peak = Math.max(peak, Math.abs(s));
+  const gain = Math.min(8, 29000 / peak);
+  const view = new DataView(new ArrayBuffer(44 + samples * 2));
+  const str = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  str(0, "RIFF"); view.setUint32(4, 36 + samples * 2, true); str(8, "WAVE");
+  str(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true); view.setUint32(24, RATE, true);
+  view.setUint32(28, RATE * 2, true); view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true); str(36, "data"); view.setUint32(40, samples * 2, true);
+  let at = 44;
+  for (const p of pieces) for (const s of p) { view.setInt16(at, s * gain, true); at += 2; }
+  return new Blob([view], { type: "audio/wav" });
+}
+
+function savePart() {
+  if (!total) return;
+  const d = startedAt || new Date();
+  const two = n => String(n).padStart(2, "0");
+  const name = `rec_${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_` +
+               `${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`;
+  const url = URL.createObjectURL(wav(chunks, total));
+
+  const li = document.createElement("li");
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name + ".wav";
+  link.textContent = `Download ${name}.wav (${Math.round(total / RATE)} s)`;
+  const player = document.createElement("audio");
+  player.controls = true;
+  player.src = url;
+  li.append(link, player);
+  if (marks.length) {
+    const p = document.createElement("div");
+    p.textContent = "Bookmarks: " + marks.map(t =>
+      `${Math.floor(t / 60)}:${two(Math.floor(t % 60))}`).join(", ");
+    li.append(p);
+  }
+  $("files").prepend(li);
+  link.click();
+
+  chunks = []; total = 0; marks = []; startedAt = null;
+}
+
+async function link() {
+  say("Connecting...");
+  const gatt = await device.gatt.connect();
+  const service = await gatt.getPrimaryService(SVC);
+  for (const [id, handler] of [[AUDIO, onAudio], [EVENT, onEvent]]) {
+    const c = await service.getCharacteristic(id);
+    c.addEventListener("characteristicvaluechanged", handler);
+    await c.startNotifications();
+  }
+  const ctrl = await service.getCharacteristic(CTRL);
+  const enc = new TextEncoder();
+  await ctrl.writeValueWithResponse(enc.encode("K" + $("key").value));
+  const now = new Date();
+  await ctrl.writeValueWithResponse(enc.encode(
+    `T${Math.floor(now.getTime() / 1000)},${now.getTimezoneOffset()}`));
+  say("Connected. Hold OK on the device to record.");
+}
+
+let retrying = false;
+async function reconnect() {
+  if (retrying) return;
+  retrying = true;
+  savePart();
+  lastSeq = null;
+  while (!device.gatt.connected) {
+    say("Lost the device. Retrying...");
+    await new Promise(r => setTimeout(r, 3000));
+    try { await link(); } catch (err) { console.log(err); }
+  }
+  retrying = false;
+}
+
+async function stayAwake() {
+  try { await navigator.wakeLock.request("screen"); } catch (err) { console.log(err); }
+}
+document.addEventListener("visibilitychange", () => {
+  if (device && document.visibilityState === "visible") stayAwake();
+});
+
+// Remember the password on this phone only.
+try { $("key").value = localStorage.getItem("pocketKey") || ""; } catch (err) {}
+
+$("connect").addEventListener("click", async () => {
+  if (!$("key").value) { say("Type the device password first."); return; }
+  try { localStorage.setItem("pocketKey", $("key").value); } catch (err) {}
+  if (!navigator.bluetooth) {
+    say("This browser has no Web Bluetooth. Use Chrome, over an https address.");
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+    device.addEventListener("gattserverdisconnected", reconnect);
+    await link();
+    stayAwake();
+  } catch (err) {
+    say("Could not connect: " + err.message);
+  }
+});
+</script>
+</body>
+</html>
