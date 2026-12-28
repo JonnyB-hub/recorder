@@ -39,6 +39,7 @@ const INDEX_STEP = [-1,-1,-1,-1,2,4,6,8];
 
 let device = null, chunks = [], total = 0, marks = [], startedAt = null;
 let lastSeq = null, lost = 0;
+let ctrl = null, lastPos = null, sending = false, watching = false;
 
 const $ = id => document.getElementById(id);
 const say = text => { $("status").textContent = text; };
@@ -148,13 +149,37 @@ async function link() {
     c.addEventListener("characteristicvaluechanged", handler);
     await c.startNotifications();
   }
-  const ctrl = await service.getCharacteristic(CTRL);
+  ctrl = await service.getCharacteristic(CTRL);
   const enc = new TextEncoder();
   await ctrl.writeValueWithResponse(enc.encode("K" + $("key").value));
   const now = new Date();
   await ctrl.writeValueWithResponse(enc.encode(
     `T${Math.floor(now.getTime() / 1000)},${now.getTimezoneOffset()}`));
   say("Connected. Hold OK on the device to record.");
+  shareLocation();
+}
+
+// Send the phone's location to the device for its map screen.
+async function sendPosition() {
+  if (!lastPos || !ctrl || sending || !device.gatt.connected) return;
+  sending = true;
+  const { latitude, longitude } = lastPos.coords;
+  try {
+    await ctrl.writeValueWithResponse(new TextEncoder().encode(
+      `L${latitude.toFixed(3)},${longitude.toFixed(3)}`));
+  } catch (err) { console.log(err); }
+  sending = false;
+}
+
+function shareLocation() {
+  sendPosition();
+  if (watching || !navigator.geolocation) return;
+  watching = true;
+  navigator.geolocation.watchPosition(
+    pos => { lastPos = pos; sendPosition(); },
+    err => say("Connected, but no location: " + err.message),
+    { maximumAge: 60000 });
+  setInterval(sendPosition, 30000);      // keeps the "age" on the map fresh
 }
 
 let retrying = false;
