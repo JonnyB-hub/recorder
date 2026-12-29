@@ -98,9 +98,13 @@ function onEvent(e) {
 }
 
 function wav(pieces, samples) {
-  let peak = 1;
-  for (const p of pieces) for (const s of p) peak = Math.max(peak, Math.abs(s));
-  const gain = Math.min(8, 29000 / peak);
+  // Set the volume from all but the loudest 0.5% of samples,
+  // so one tap or click cannot keep the whole recording quiet.
+  const counts = new Uint32Array(32769);
+  for (const p of pieces) for (const s of p) counts[Math.abs(s)]++;
+  let level = 32768, above = 0;
+  while (level > 1 && above + counts[level] <= samples * 0.005) above += counts[level--];
+  const gain = Math.min(8, 24000 / level);
   const view = new DataView(new ArrayBuffer(44 + samples * 2));
   const str = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
   str(0, "RIFF"); view.setUint32(4, 36 + samples * 2, true); str(8, "WAVE");
@@ -109,7 +113,7 @@ function wav(pieces, samples) {
   view.setUint32(28, RATE * 2, true); view.setUint16(32, 2, true);
   view.setUint16(34, 16, true); str(36, "data"); view.setUint32(40, samples * 2, true);
   let at = 44;
-  for (const p of pieces) for (const s of p) { view.setInt16(at, s * gain, true); at += 2; }
+  for (const p of pieces) for (const s of p) { view.setInt16(at, Math.max(-32768, Math.min(32767, s * gain)), true); at += 2; }
   return new Blob([view], { type: "audio/wav" });
 }
 
