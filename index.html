@@ -40,6 +40,7 @@ const INDEX_STEP = [-1,-1,-1,-1,2,4,6,8];
 let device = null, chunks = [], total = 0, marks = [], startedAt = null;
 let lastSeq = null, lost = 0;
 let ctrl = null, lastPos = null, sending = false, watching = false;
+let capturing = false;   // true while audio is arriving
 
 const $ = id => document.getElementById(id);
 const say = text => { $("status").textContent = text; };
@@ -66,6 +67,7 @@ function decode(view) {
 }
 
 function onAudio(e) {
+  capturing = true;
   const view = e.target.value;
   if (view.byteLength < 6 || view.byteLength < 6 + view.getUint8(5)) return;
   const seq = view.getUint16(0, true);
@@ -90,8 +92,8 @@ function onAudio(e) {
 
 function onEvent(e) {
   const text = new TextDecoder().decode(e.target.value);
-  if (text === "START") { savePart(); lastSeq = null; lost = 0; }
-  if (text === "STOP") { savePart(); lastSeq = null; say("Connected. Saved."); }
+  if (text === "START") { capturing = true; savePart(); lastSeq = null; lost = 0; }
+  if (text === "STOP") { savePart(); capturing = false; lastSeq = null; say("Connected. Saved."); sendPosition(); }
   if (text === "MARK") marks.push(total / RATE);
 }
 
@@ -128,6 +130,9 @@ function savePart() {
   player.controls = true;
   player.src = url;
   li.append(link, player);
+  const info = document.createElement("div");
+  info.textContent = `Lost packets: ${lost}`;
+  li.append(info);
   if (marks.length) {
     const p = document.createElement("div");
     p.textContent = "Bookmarks: " + marks.map(t =>
@@ -137,7 +142,7 @@ function savePart() {
   $("files").prepend(li);
   link.click();
 
-  chunks = []; total = 0; marks = []; startedAt = null;
+  chunks = []; total = 0; marks = []; startedAt = null; lost = 0;
 }
 
 async function link() {
@@ -161,7 +166,7 @@ async function link() {
 
 // Send the phone's location to the device for its map screen.
 async function sendPosition() {
-  if (!lastPos || !ctrl || sending || !device.gatt.connected) return;
+  if (capturing || !lastPos || !ctrl || sending || !device.gatt.connected) return;
   sending = true;
   const { latitude, longitude } = lastPos.coords;
   try {
@@ -187,6 +192,7 @@ async function reconnect() {
   if (retrying) return;
   retrying = true;
   savePart();
+  capturing = false;
   lastSeq = null;
   while (!device.gatt.connected) {
     say("Lost the device. Retrying...");
